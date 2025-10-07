@@ -69,6 +69,7 @@ template <
     int GROUP_SIZE,
     int SUBGROUP_SIZE>
 void segmented_group_radix_sort_pairs_kernel(
+    sycl::queue& q,
     const key_t* keys_in,
     key_t* keys_out,
     const value_t* values_in,
@@ -87,7 +88,7 @@ void segmented_group_radix_sort_pairs_kernel(
   sycl_kernel_submit(
       num_segments * GROUP_SIZE,
       GROUP_SIZE,
-      at::xpu::getCurrentSYCLQueue(),
+      q,
       caller);
 }
 
@@ -150,6 +151,7 @@ template <
     int GROUP_SIZE,
     int SUBGROUP_SIZE>
 void segmented_radix_sort_pairs_upsweep_kernel(
+    sycl::queue& q,
     const key_t* keys_in,
     int* counts,
     int num_segments,
@@ -170,7 +172,7 @@ void segmented_radix_sort_pairs_upsweep_kernel(
   sycl_kernel_submit(
       num_segments * num_tiles * GROUP_SIZE,
       GROUP_SIZE,
-      at::xpu::getCurrentSYCLQueue(),
+      q,
       caller);
 }
 
@@ -201,6 +203,7 @@ struct SegmentedRadixSortPairsScanFunctor
 
 template <int KEYS_PER_ITEM, int GROUP_SIZE, int SUBGROUP_SIZE>
 void segmented_radix_sort_pairs_scan_kernel(
+    sycl::queue& q,
     int* counts,
     int num_tiles,
     int num_segments) {
@@ -209,7 +212,7 @@ void segmented_radix_sort_pairs_scan_kernel(
   sycl_kernel_submit(
       num_segments * GROUP_SIZE,
       GROUP_SIZE,
-      at::xpu::getCurrentSYCLQueue(),
+      q,
       caller);
 }
 
@@ -279,6 +282,7 @@ template <
     int GROUP_SIZE,
     int SUBGROUP_SIZE>
 void segmented_radix_sort_pairs_downsweep_kernel(
+    sycl::queue& q,
     const key_t* keys_in,
     key_t* keys_out,
     const value_t* values_in,
@@ -310,7 +314,7 @@ void segmented_radix_sort_pairs_downsweep_kernel(
   sycl_kernel_submit(
       num_segments * num_tiles * GROUP_SIZE,
       GROUP_SIZE,
-      at::xpu::getCurrentSYCLQueue(),
+      q,
       caller);
 }
 
@@ -331,6 +335,7 @@ template <
     int GROUP_SIZE,
     int SUBGROUP_SIZE>
 void segmented_radix_sort_pairs_kernel(
+    sycl::queue& q,
     const key_t* keys_in,
     key_t* keys_out,
     const value_t* values_in,
@@ -372,12 +377,12 @@ void segmented_radix_sort_pairs_kernel(
         KEYS_PER_ITEM,
         GROUP_SIZE,
         SUBGROUP_SIZE>(
-        keys_in_, counts, num_segments, num_elements, begin_bit, end_bit);
+        q, keys_in_, counts, num_segments, num_elements, begin_bit, end_bit);
 
     segmented_radix_sort_pairs_scan_kernel<
         KEYS_PER_ITEM,
         GROUP_SIZE,
-        SUBGROUP_SIZE>(counts, num_tiles, num_segments);
+        SUBGROUP_SIZE>(q, counts, num_tiles, num_segments);
 
     segmented_radix_sort_pairs_downsweep_kernel<
         key_t,
@@ -386,6 +391,7 @@ void segmented_radix_sort_pairs_kernel(
         KEYS_PER_ITEM,
         GROUP_SIZE,
         SUBGROUP_SIZE>(
+        q,
         keys_in_,
         keys_out_,
         values_in_,
@@ -562,6 +568,7 @@ template <
     bool IS_DESCENDING,
     int SUBGROUP_SIZE = 32>
 void segmented_sort_pairs_(
+    sycl::queue& q,
     const key_t* keys_in,
     key_t* keys_out,
     const value_t* values_in,
@@ -581,7 +588,7 @@ void segmented_sort_pairs_(
         4 / scaling_coef,
         512,
         SUBGROUP_SIZE>(
-        keys_in, keys_out, values_in, values_out, num_segments, num_elements);
+        q, keys_in, keys_out, values_in, values_out, num_segments, num_elements);
   } else if (num_elements > 2048 / scaling_coef) {
     segmented_group_radix_sort_pairs_kernel<
         key_t,
@@ -590,7 +597,7 @@ void segmented_sort_pairs_(
         4 / scaling_coef,
         1024,
         SUBGROUP_SIZE>(
-        keys_in, keys_out, values_in, values_out, num_segments, num_elements);
+        q, keys_in, keys_out, values_in, values_out, num_segments, num_elements);
   } else if (num_elements > 1024 / scaling_coef) {
     segmented_group_radix_sort_pairs_kernel<
         key_t,
@@ -599,7 +606,7 @@ void segmented_sort_pairs_(
         4 / scaling_coef,
         512,
         SUBGROUP_SIZE>(
-        keys_in, keys_out, values_in, values_out, num_segments, num_elements);
+        q, keys_in, keys_out, values_in, values_out, num_segments, num_elements);
   } else if (num_elements > 512 / scaling_coef) {
     segmented_group_radix_sort_pairs_kernel<
         key_t,
@@ -608,7 +615,7 @@ void segmented_sort_pairs_(
         4 / scaling_coef,
         256,
         SUBGROUP_SIZE>(
-        keys_in, keys_out, values_in, values_out, num_segments, num_elements);
+        q, keys_in, keys_out, values_in, values_out, num_segments, num_elements);
   } else if (num_elements > 256 / scaling_coef) {
     segmented_group_radix_sort_pairs_kernel<
         key_t,
@@ -617,7 +624,7 @@ void segmented_sort_pairs_(
         4 / scaling_coef,
         128,
         SUBGROUP_SIZE>(
-        keys_in, keys_out, values_in, values_out, num_segments, num_elements);
+        q, keys_in, keys_out, values_in, values_out, num_segments, num_elements);
   } else {
     segmented_group_radix_sort_pairs_kernel<
         key_t,
@@ -626,12 +633,13 @@ void segmented_sort_pairs_(
         4 / scaling_coef,
         64,
         SUBGROUP_SIZE>(
-        keys_in, keys_out, values_in, values_out, num_segments, num_elements);
+        q, keys_in, keys_out, values_in, values_out, num_segments, num_elements);
   }
 }
 
 template <typename key_t, typename value_t>
 void segmented_sort_pairs(
+    sycl::queue& q,
     const key_t* keys_in,
     key_t* keys_out,
     const value_t* values_in,
@@ -641,10 +649,37 @@ void segmented_sort_pairs(
     bool descending) {
   if (descending)
     segmented_sort_pairs_<key_t, value_t, true>(
-        keys_in, keys_out, values_in, values_out, num_segments, num_elements);
+        q, keys_in, keys_out, values_in, values_out, num_segments, num_elements);
   else
     segmented_sort_pairs_<key_t, value_t, false>(
-        keys_in, keys_out, values_in, values_out, num_segments, num_elements);
+        q, keys_in, keys_out, values_in, values_out, num_segments, num_elements);
+}
+
+template <typename key_t, typename value_t>
+void sort_pairs(
+  sycl::queue& q,
+    const key_t* keys_in,
+    key_t* keys_out,
+    const value_t* values_in,
+    value_t* values_out,
+    int num_elements,
+    bool descending) {
+  segmented_sort_pairs<key_t, value_t>(
+      q, keys_in, keys_out, values_in, values_out, 1, num_elements, descending);
+}
+
+// Backward compatibility overloads that use getCurrentSYCLQueue()
+template <typename key_t, typename value_t>
+void segmented_sort_pairs(
+    const key_t* keys_in,
+    key_t* keys_out,
+    const value_t* values_in,
+    value_t* values_out,
+    int num_segments,
+    int num_elements,
+    bool descending) {
+  segmented_sort_pairs<key_t, value_t>(
+      at::xpu::getCurrentSYCLQueue(), keys_in, keys_out, values_in, values_out, num_segments, num_elements, descending);
 }
 
 template <typename key_t, typename value_t>
@@ -655,8 +690,8 @@ void sort_pairs(
     value_t* values_out,
     int num_elements,
     bool descending) {
-  segmented_sort_pairs<key_t, value_t>(
-      keys_in, keys_out, values_in, values_out, 1, num_elements, descending);
+  sort_pairs<key_t, value_t>(
+      at::xpu::getCurrentSYCLQueue(), keys_in, keys_out, values_in, values_out, num_elements, descending);
 }
 
 inline uint64_t radix_select_last_power2(uint64_t n) {

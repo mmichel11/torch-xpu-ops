@@ -1694,6 +1694,7 @@ void sort(
 
 template <typename KeyType, typename ValueType>
 void sort(
+    sycl::queue& q,
     const KeyType* in_key,
     KeyType* out_key,
     ValueType* out_val,
@@ -1701,7 +1702,7 @@ void sort(
     bool descending) {
   RECORD_FUNCTION("pstl::sort", {});
   sort_pairs<KeyType, ValueType>(
-      in_key, out_key, nullptr, out_val, sort_sz, descending);
+      q, in_key, out_key, nullptr, out_val, sort_sz, descending);
 }
 
 template <class T, class ForwardIt>
