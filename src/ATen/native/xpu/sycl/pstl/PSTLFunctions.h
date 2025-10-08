@@ -1,16 +1,8 @@
 #pragma once
 
-#include <ATen/ceil_div.h>
 #include <ATen/native/xpu/sycl/MemoryAccess.h>
 #include <ATen/native/xpu/sycl/MemoryAccessUtils.h>
 #include <ATen/native/xpu/sycl/SortingKernels.h>
-#include <ATen/ops/full.h>
-#include <ATen/ops/full_like.h>
-#include <ATen/ops/ones.h>
-#include <ATen/ops/ones_like.h>
-#include <ATen/ops/zeros.h>
-#include <ATen/ops/zeros_like.h>
-#include <ATen/record_function.h>
 #include <comm/SYCLContext.h>
 #include <comm/SYCLHelpers.h>
 #include <comm/TensorOptions.h>
@@ -82,26 +74,6 @@ struct GetItemFunctor : public __SYCL_KER_CONFIG_CONVENTION__ {
   InputIt d_first_;
 };
 
-template <class T, class InputIt>
-static inline T get_item(InputIt first, InputIt last, T index) {
-  RECORD_FUNCTION("get_item_xpu", {});
-  const auto N = std::distance(first, last);
-  auto& q = getCurrentSYCLQueue();
-
-  T res = -1;
-  if (index >= N)
-    return res;
-
-  auto options = map_options<T>();
-  Tensor d_tensor = at::empty({N}, options);
-  T* d_tensor_ptr = d_tensor.data_ptr<T>();
-
-  GetItemFunctor<T, InputIt> kfn1(first, index, d_tensor_ptr);
-  sycl_kernel_submit(sycl::range<1>(N), q, kfn1);
-  res = d_tensor[index].template item<T>();
-
-  return res;
-}
 
 template <int scan_type, class InputIt, class OutputIt, class T>
 struct KSScanKernelFunctor : public __SYCL_KER_CONFIG_CONVENTION__ {
@@ -255,61 +227,6 @@ struct ScanAccumulateKernelFunctor : public __SYCL_KER_CONFIG_CONVENTION__ {
   int64_t N_;
 };
 
-template <int scan_type, class InputIt, class OutputIt, class T>
-static inline OutputIt _scan_kernel(
-    InputIt first,
-    InputIt last,
-    OutputIt d_first,
-    T init) {
-  using KSScanKernel = KSScanKernelFunctor<scan_type, InputIt, OutputIt, T>;
-  using KSScanWithCarrierKernel =
-      KSScanWithCarrierKernelFunctor<scan_type, InputIt, OutputIt, T>;
-
-  const auto N = std::distance(first, last);
-  auto& q = getCurrentSYCLQueue();
-  const auto kss_wgroup_size = syclMaxWorkGroupSize<KSScanKernel>();
-
-  auto options = map_options<T>();
-
-  if (N <= kss_wgroup_size) {
-    // Kogge-Stone addr algorithm;
-    KSScanKernel kfn1(first, init, N, d_first);
-    sycl_kernel_submit(sycl::range<1>(N), sycl::range<1>(N), q, kfn1);
-
-    return d_first + N;
-  }
-
-  const auto kssc_wgroup_size = syclMaxWorkGroupSize<KSScanWithCarrierKernel>();
-  auto ngroups = (N + kssc_wgroup_size - 1) / kssc_wgroup_size;
-  Tensor carry = at::empty({ngroups}, options);
-  T* carry_ptr = carry.data_ptr<T>();
-
-  // 1. do exclusive_scan on each workgroups
-  KSScanWithCarrierKernel kfn2(
-      first, init, N, carry_ptr, kssc_wgroup_size, d_first);
-  sycl_kernel_submit(
-      sycl::range<1>(ngroups * kssc_wgroup_size),
-      sycl::range<1>(kssc_wgroup_size),
-      q,
-      kfn2);
-
-  // 2. recursion for carry
-  _scan_kernel<0>(carry_ptr, carry_ptr + ngroups, carry_ptr, (T)0);
-
-  // 3. reduce among all work groups and flush data to dst
-  ScanAccumulateKernelFunctor<OutputIt, T> kfn3(d_first, carry_ptr, N);
-
-  const auto sa_wgroup_size = syclMaxWorkGroupSize(kfn3);
-  ngroups = (N + sa_wgroup_size - 1) / sa_wgroup_size;
-
-  sycl_kernel_submit(
-      sycl::range<1>(ngroups * sa_wgroup_size),
-      sycl::range<1>(sa_wgroup_size),
-      q,
-      kfn3);
-
-  return d_first + N;
-}
 
 template <typename T, class InputIt, class OutputIt>
 static inline OutputIt exclusive_scan(
@@ -418,32 +335,6 @@ struct ReverseCopyKernelFunctor {
   index_t N_;
 };
 
-template <typename index_t, class InputIt, class OutputIt>
-static inline OutputIt reverse_copy(
-    InputIt first,
-    InputIt last,
-    OutputIt d_first) {
-  RECORD_FUNCTION("copy_xpu", {});
-  const auto N = std::distance(first, last);
-  auto& q = getCurrentSYCLQueue();
-
-  auto index_options = map_options<index_t>();
-
-  Tensor global_mask = at::ones({N}, index_options);
-  Tensor target_pos = at::empty({N}, index_options);
-  index_t* gmask_ptr = global_mask.data_ptr<index_t>();
-  index_t* tpos_ptr = target_pos.data_ptr<index_t>();
-
-  inclusive_scan(gmask_ptr, gmask_ptr + N, tpos_ptr, static_cast<index_t>(0));
-
-  // copy selected data into dst
-  ReverseCopyKernelFunctor<index_t, InputIt, OutputIt> kfn(
-      first, d_first, tpos_ptr, static_cast<index_t>(N));
-  sycl_kernel_submit(sycl::range<1>(N), q, kfn);
-
-  index_t M = target_pos[N - 1].template item<index_t>();
-  return d_first + M;
-}
 
 template <typename index_t, class InputIt, class OutputIt>
 struct CopyIfKernelFunctor {
@@ -473,39 +364,6 @@ struct CopyIfKernelFunctor {
   index_t* tpos_ptr_;
 };
 
-template <typename index_t, class InputIt, class OutputIt, class UnaryPredicate>
-static inline OutputIt copy_if(
-    InputIt first,
-    InputIt last,
-    OutputIt d_first,
-    UnaryPredicate pred) {
-  RECORD_FUNCTION("copy_if_xpu", {});
-  const auto N = std::distance(first, last);
-  auto& q = getCurrentSYCLQueue();
-
-  auto index_options = map_options<index_t>();
-
-  Tensor global_mask = at::empty({N}, index_options);
-  Tensor target_pos = at::empty({N}, index_options);
-  index_t* gmask_ptr = global_mask.data_ptr<index_t>();
-  index_t* tpos_ptr = target_pos.data_ptr<index_t>();
-
-  // 1. get mask for `if` positions
-  PredictKernelFunctor<index_t, InputIt, OutputIt, UnaryPredicate> kfn1(
-      first, pred, gmask_ptr);
-  sycl_kernel_submit(sycl::range<1>(N), q, kfn1);
-
-  // 2. get target positions(with shift -1) using inclusive_scan
-  inclusive_scan(gmask_ptr, gmask_ptr + N, tpos_ptr, static_cast<index_t>(0));
-
-  // 3. copy selected data into dst
-  CopyIfKernelFunctor<index_t, InputIt, OutputIt> kfn2(
-      first, d_first, gmask_ptr, tpos_ptr);
-  sycl_kernel_submit(sycl::range<1>(N), q, kfn2);
-
-  index_t M = target_pos[N - 1].template item<index_t>();
-  return d_first + M;
-}
 
 template <
     typename output_t,
@@ -793,44 +651,6 @@ struct SimpleCopyKernelFunctor {
   T* scratchpad_ptr_;
 };
 
-template <typename T, typename index_t, class ForwardIt, class BinaryPredicate>
-ForwardIt unique(ForwardIt first, ForwardIt last, BinaryPredicate p) {
-  RECORD_FUNCTION("unique_kernel_xpu", {});
-  const auto N = std::distance(first, last);
-  auto& q = getCurrentSYCLQueue();
-
-  auto options = map_options<T>();
-  auto index_options = map_options<index_t>();
-
-  Tensor global_mask = at::empty({N}, index_options);
-  Tensor target_pos = at::empty({N}, index_options);
-  index_t* gmask_ptr = global_mask.data_ptr<index_t>();
-  index_t* tpos_ptr = target_pos.data_ptr<index_t>();
-
-  // 1. get mask for `if` positions
-  ExclusiveAdjacentDifferenceKernelFunctor<index_t, ForwardIt, BinaryPredicate>
-      kfn1(first, gmask_ptr, p);
-  sycl_kernel_submit(sycl::range<1>(N), q, kfn1);
-
-  // 2. get target positions with exclusive_scan
-  exclusive_scan(gmask_ptr, gmask_ptr + N, tpos_ptr, static_cast<index_t>(0));
-
-  // 3. copy selected data into dst
-  Tensor scratchpad = at::empty({N}, options);
-  T* scratchpad_ptr = scratchpad.data_ptr<T>();
-
-  ExclusiveCopyIfKernelFunctor<T, index_t, ForwardIt, BinaryPredicate> kfn2(
-      first, gmask_ptr, tpos_ptr, scratchpad_ptr);
-  sycl_kernel_submit(sycl::range<1>(N), q, kfn2);
-
-  index_t M = global_mask[N - 1].template item<index_t>() +
-      target_pos[N - 1].template item<index_t>();
-
-  SimpleCopyKernelFunctor<T, ForwardIt> kfn3(first, scratchpad_ptr);
-  sycl_kernel_submit(sycl::range<1>(M), q, kfn3);
-
-  return first + M;
-}
 
 template <
     typename T,
@@ -892,70 +712,6 @@ struct SimpleCopyWithZipKernelFunctor {
   zT* z_scratchpad_ptr_;
 };
 
-template <
-    typename T,
-    typename zT,
-    typename index_t,
-    class ForwardIt,
-    class ZipForwardIt,
-    class BinaryPredicate>
-std::tuple<ForwardIt, ZipForwardIt> unique_with_zip(
-    ForwardIt first,
-    ForwardIt last,
-    ZipForwardIt z_first,
-    BinaryPredicate p) {
-  RECORD_FUNCTION("unique_with_zip_xpu", {});
-  const auto N = std::distance(first, last);
-  auto& q = getCurrentSYCLQueue();
-
-  auto options = map_options<T>();
-  auto z_options = map_options<zT>();
-  auto index_options = map_options<index_t>();
-
-  Tensor global_mask = at::empty({N}, index_options);
-  Tensor target_pos = at::empty({N}, index_options);
-  index_t* gmask_ptr = global_mask.data_ptr<index_t>();
-  index_t* tpos_ptr = target_pos.data_ptr<index_t>();
-
-  // 1. get mask for `if` positions
-  ExclusiveAdjacentDifferenceKernelFunctor<index_t, ForwardIt, BinaryPredicate>
-      kfn1(first, gmask_ptr, p);
-  sycl_kernel_submit(sycl::range<1>(N), q, kfn1);
-
-  // 2. get target positions with exclusive_scan
-  exclusive_scan(gmask_ptr, gmask_ptr + N, tpos_ptr, static_cast<index_t>(0));
-
-  // 3. copy selected data into dst
-  Tensor scratchpad = at::empty({N}, options);
-  Tensor z_scratchpad = at::empty({N}, z_options);
-  T* scratchpad_ptr = scratchpad.data_ptr<T>();
-  zT* z_scratchpad_ptr = z_scratchpad.data_ptr<zT>();
-
-  ExclusiveCopyIfWithZipKernelFunctor<
-      T,
-      zT,
-      index_t,
-      ForwardIt,
-      ZipForwardIt,
-      BinaryPredicate>
-      kfn2(
-          first,
-          z_first,
-          gmask_ptr,
-          tpos_ptr,
-          scratchpad_ptr,
-          z_scratchpad_ptr);
-  sycl_kernel_submit(sycl::range<1>(N), q, kfn2);
-
-  index_t M = global_mask[N - 1].template item<index_t>() +
-      target_pos[N - 1].template item<index_t>();
-
-  SimpleCopyWithZipKernelFunctor<T, zT, ForwardIt, ZipForwardIt> kfn3(
-      first, z_first, scratchpad_ptr, z_scratchpad_ptr);
-  sycl_kernel_submit(sycl::range<1>(M), q, kfn3);
-
-  return std::make_tuple<ForwardIt, ZipForwardIt>(first + M, z_first + M);
-}
 
 template <
     typename output_t,
@@ -981,40 +737,6 @@ struct AdjacentDifferenceKernelFunctor {
   BinaryOperation op_;
   OutputIt adiff_;
 };
-
-template <
-    typename output_t,
-    class InputIt,
-    class OutputIt,
-    class BinaryOperation>
-OutputIt adjacent_difference(
-    InputIt first,
-    InputIt last,
-    OutputIt d_first,
-    BinaryOperation op) {
-  RECORD_FUNCTION("adjacent_difference", {});
-  const auto N = std::distance(first, last);
-  auto& q = getCurrentSYCLQueue();
-
-  Tensor scratchpad;
-  OutputIt adiff = d_first;
-  bool is_inplace = (void*)first == (void*)d_first ? true : false;
-  if (is_inplace) {
-    scratchpad = at::empty({N}, map_options<output_t>());
-    adiff = scratchpad.data_ptr<output_t>();
-  }
-
-  AdjacentDifferenceKernelFunctor<output_t, InputIt, OutputIt, BinaryOperation>
-      kfn1(first, op, adiff);
-  sycl_kernel_submit(sycl::range<1>(N), q, kfn1);
-
-  if (is_inplace) {
-    SimpleCopyKernelFunctor<output_t, OutputIt> kfn2(d_first, adiff);
-    sycl_kernel_submit(sycl::range<1>(N), q, kfn2);
-  }
-
-  return d_first + N;
-}
 
 struct AdjacentDifferenceFunctor {
   template <typename T>
@@ -1058,64 +780,6 @@ struct CountBySegmentCopyIfKernelFunctor {
   index_t* gmask_ptr_;
 };
 
-template <
-    typename input_t,
-    typename output_t,
-    typename index_t,
-    class InputIt,
-    class OutputIt,
-    class BinaryPredicate>
-OutputIt count_by_segment(
-    InputIt first,
-    InputIt last,
-    OutputIt d_first,
-    BinaryPredicate p) {
-  RECORD_FUNCTION("count_by_segment_xpu", {});
-  const auto N = std::distance(first, last);
-  auto& q = getCurrentSYCLQueue();
-
-  auto options = map_options<output_t>();
-  auto index_options = map_options<index_t>();
-
-  Tensor global_mask = at::empty({N}, index_options);
-  Tensor target_pos = at::empty({N}, index_options);
-  index_t* gmask_ptr = global_mask.data_ptr<index_t>();
-  index_t* tpos_ptr = target_pos.data_ptr<index_t>();
-
-  // 1. get mask for `if` positions
-  ExclusiveAdjacentDifferenceKernelFunctor<index_t, InputIt, BinaryPredicate>
-      kfn1(first, gmask_ptr, p);
-  sycl_kernel_submit(sycl::range<1>(N), q, kfn1);
-
-  // 2. get target positions with inclusive_scan
-  inclusive_scan(gmask_ptr, gmask_ptr + N, tpos_ptr, static_cast<index_t>(0));
-
-  // 3. calculate counts for each unique point
-  Tensor range = at::empty({N + 1}, options);
-  output_t* range_ptr = range.data_ptr<output_t>();
-  auto range_begin = range_ptr;
-  itoa(range_begin, range_begin + N + 1, (output_t)0);
-  Tensor picked_range = at::empty({N + 1}, options);
-  output_t* picked_range_ptr = picked_range.data_ptr<output_t>();
-  auto picked_range_begin = picked_range_ptr;
-  auto picked_range_end = picked_range_begin;
-  auto fn = CountBySegmentCopyIfKernelFunctor<output_t, index_t>(gmask_ptr);
-  picked_range_end =
-      copy_if<index_t>(range_begin, range_begin + N, picked_range_begin, fn);
-  auto num_out = std::distance(picked_range_begin, picked_range_end);
-  picked_range[num_out] = N;
-  // notice: the temp tensor `range` will be re-used to store the result of
-  // adjacent_difference
-  adjacent_difference<index_t>(
-      picked_range_begin + 1, picked_range_begin + num_out + 1, range_begin);
-
-  // 4. flush range to every elements of counts
-  IndexCopyKernelFunctor<output_t, index_t, OutputIt> kfn2(
-      d_first, range_ptr, tpos_ptr);
-  sycl_kernel_submit(sycl::range<1>(N), q, kfn2);
-
-  return d_first + N;
-}
 
 template <typename T>
 inline void swap_var(T& t1, T& t2) {
@@ -1428,75 +1092,6 @@ struct VecCopyKernelImplFunctor {
   val_vec_t* tmp_val_vec_ptr_;
 };
 
-template <int vec_size, typename KeyType, typename ValueType>
-void vec_copy_kernel_impl(
-    KeyType* key,
-    KeyType* tmp_key_data,
-    ValueType* val,
-    ValueType* tmp_val_data,
-    const size_t sort_sz) {
-  auto& q = getCurrentSYCLQueue();
-  using key_vec_t = at::native::memory::aligned_vector<KeyType, vec_size>;
-  using val_vec_t = at::native::memory::aligned_vector<ValueType, vec_size>;
-  key_vec_t* key_vec_ptr = reinterpret_cast<key_vec_t*>(key);
-  key_vec_t* tmp_key_vec_ptr = reinterpret_cast<key_vec_t*>(tmp_key_data);
-  val_vec_t* val_vec_ptr = reinterpret_cast<val_vec_t*>(val);
-  val_vec_t* tmp_val_vec_ptr = reinterpret_cast<val_vec_t*>(tmp_val_data);
-  auto num_work_item = ceil_div(sort_sz, (size_t)vec_size);
-  VecCopyKernelImplFunctor<vec_size, KeyType, ValueType, key_vec_t, val_vec_t>
-      kfn(key,
-          tmp_key_data,
-          val,
-          tmp_val_data,
-          sort_sz,
-          key_vec_ptr,
-          tmp_key_vec_ptr,
-          val_vec_ptr,
-          tmp_val_vec_ptr);
-  sycl_kernel_submit(sycl::range<1>(num_work_item), q, kfn);
-}
-
-template <typename KeyType, typename ValueType>
-void copy_to_dst(
-    KeyType* key,
-    KeyType* tmp_key_data,
-    ValueType* val,
-    ValueType* tmp_val_data,
-    const size_t sort_sz) {
-  int vec_size_key = at::native::memory::can_vectorize_up_to<KeyType>(
-      reinterpret_cast<char*>(key));
-  auto vec_size_val = at::native::memory::can_vectorize_up_to<ValueType>(
-      reinterpret_cast<char*>(val));
-  auto vec_size = std::min(vec_size_key, vec_size_val);
-
-#define VEC_COPY_KERNEL_IMPL(vec_size)                  \
-  {                                                     \
-    vec_copy_kernel_impl<vec_size, KeyType, ValueType>( \
-        key, tmp_key_data, val, tmp_val_data, sort_sz); \
-  }
-
-  switch (vec_size) {
-    case 8: {
-      VEC_COPY_KERNEL_IMPL(8);
-      break;
-    }
-    case 4: {
-      VEC_COPY_KERNEL_IMPL(4);
-      break;
-    }
-    case 2: {
-      VEC_COPY_KERNEL_IMPL(2);
-      break;
-    }
-    case 1: {
-      VEC_COPY_KERNEL_IMPL(1);
-      break;
-    }
-    default:
-      VEC_COPY_KERNEL_IMPL(1);
-  }
-#undef VEC_COPY_KERNEL_IMPL
-}
 
 template <typename KeyType, typename ValueType, typename CompFunc>
 struct LeafSortKernelFunctor {
@@ -1596,75 +1191,6 @@ struct MergeSortKernelFunctor {
   const CompFunc comp_t_;
   bool data_in_tmp_;
 };
-
-// merge sort: only for 1d (single batch) tensor sort
-template <typename KeyType, typename ValueType, typename CompFunc>
-void merge_sort(
-    KeyType* key,
-    ValueType* val,
-    const size_t sort_sz,
-    const CompFunc comp_t) {
-  RECORD_FUNCTION("merge_sort", {});
-  const size_t leaf = 4;
-  const size_t optimal_chunk = 4;
-
-  const size_t leaf_step = ((sort_sz - 1) / leaf) + 1;
-  auto& q = getCurrentSYCLQueue();
-
-  // 1, leaf sort
-  LeafSortKernelFunctor<KeyType, ValueType, CompFunc> kfn1(
-      key, val, leaf, sort_sz, comp_t);
-  sycl_kernel_submit(sycl::range<1>(leaf_step), q, kfn1);
-
-  auto key_options = map_options<KeyType>();
-  auto val_options = map_options<ValueType>();
-  Tensor tmp_key = at::empty({static_cast<long>(sort_sz)}, key_options);
-  Tensor tmp_val = at::empty({static_cast<long>(sort_sz)}, val_options);
-  auto tmp_key_data = tmp_key.data_ptr<KeyType>();
-  auto tmp_val_data = tmp_val.data_ptr<ValueType>();
-
-  bool data_in_tmp = false;
-
-  size_t sorted = leaf;
-  size_t chunk = std::min(leaf, optimal_chunk);
-
-  while (sorted < sort_sz) {
-    size_t sorted_pair = 2 * sorted;
-    size_t chunk_num_per_sorted = sorted / chunk;
-    size_t full_pairs = sort_sz / sorted_pair;
-    size_t incomplete_pair = sort_sz - sorted_pair * full_pairs;
-    size_t first_block_in_incomplete_pair =
-        incomplete_pair > sorted ? sorted : incomplete_pair;
-    size_t incomplete_last_chunk = first_block_in_incomplete_pair % chunk != 0;
-    size_t incomplete_pair_steps =
-        first_block_in_incomplete_pair / chunk + incomplete_last_chunk;
-    size_t full_pair_steps = full_pairs * chunk_num_per_sorted;
-    size_t steps = full_pair_steps + incomplete_pair_steps;
-
-    MergeSortKernelFunctor<KeyType, ValueType, CompFunc> kfn2(
-        sorted_pair,
-        chunk_num_per_sorted,
-        chunk,
-        sorted,
-        key,
-        val,
-        tmp_key_data,
-        tmp_val_data,
-        sort_sz,
-        comp_t,
-        data_in_tmp);
-    sycl_kernel_submit(sycl::range<1>(steps), q, kfn2);
-
-    data_in_tmp = !data_in_tmp;
-    sorted = sorted_pair;
-    if (chunk < optimal_chunk)
-      chunk *= 2;
-  }
-  if (data_in_tmp) {
-    copy_to_dst<KeyType, ValueType>(
-        key, tmp_key_data, val, tmp_val_data, sort_sz);
-  }
-}
 
 // xpu::pstl::sort for non-batched tensor sort case.
 // we have two sort API: one for user defined compare function; one for
@@ -1841,91 +1367,7 @@ void scatter_if(
   pstl::transform_if<T>(first, last, stencil, map, output, identity, pred);
 }
 
-template <
-    class ValueType,
-    class InputIt1,
-    class InputIt2,
-    class OutputIt1,
-    class OutputIt2,
-    typename BinaryPredicate,
-    typename BinaryFunction>
-OutputIt2 reduce_by_key(
-    InputIt1 keys_first,
-    InputIt1 keys_last,
-    InputIt2 values_first,
-    OutputIt1 keys_output,
-    OutputIt2 values_output,
-    BinaryPredicate binary_pred,
-    BinaryFunction binary_op) {
-  // typedef ValueType FlagType;
 
-  if (keys_first == keys_last)
-    return values_output;
-
-  // input size
-  auto N = std::distance(keys_first, keys_last);
-
-  auto values_last = values_first + N;
-  auto flag_options = map_options<ValueType>();
-
-  // compute head flags
-  Tensor head_flags = at::ones({N}, flag_options);
-  auto head_flags_first = head_flags.data_ptr<ValueType>();
-  Not2Pred<BinaryPredicate> not2(binary_pred);
-  pstl::transform<ValueType>(
-      keys_first, keys_last - 1, keys_first + 1, head_flags_first + 1, not2);
-
-  // compute tail flags
-  Tensor tail_flags = at::ones({N}, flag_options);
-  auto tail_flags_first = tail_flags.data_ptr<ValueType>();
-  pstl::transform<ValueType>(
-      keys_first, keys_last - 1, keys_first + 1, tail_flags_first, not2);
-
-  auto value_options = map_options<ValueType>();
-  // scan the values by flag
-  Tensor scanned_values = at::zeros({N}, value_options);
-  auto scanned_values_first = scanned_values.data_ptr<ValueType>();
-
-  Tensor scanned_tail_flags = at::ones({N}, flag_options);
-  ValueType* scanned_tail_flags_first =
-      scanned_tail_flags.data_ptr<ValueType>();
-
-  pstl::inclusive_scan_if<int64_t>(
-      values_first,
-      values_last,
-      head_flags_first,
-      scanned_values_first,
-      binary_op);
-
-  pstl::exclusive_scan(
-      tail_flags_first,
-      tail_flags_first + N,
-      scanned_tail_flags_first,
-      static_cast<ValueType>(0));
-
-  // number of unique keys
-  int64_t new_sz =
-      pstl::get_item<int64_t>(
-          scanned_tail_flags_first, scanned_tail_flags_first + N, N - 1) +
-      1;
-
-  // scatter the keys and accumulated values
-  pstl::scatter_if<ValueType>(
-      keys_first,
-      keys_last,
-      scanned_tail_flags_first,
-      head_flags_first,
-      keys_output);
-
-  pstl::scatter_if<ValueType>(
-      scanned_values_first,
-      scanned_values_first + N,
-      scanned_tail_flags_first,
-      tail_flags_first,
-      values_output);
-
-  return values_output + new_sz;
-}
 
 template <
     class ValueType,
